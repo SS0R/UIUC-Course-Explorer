@@ -2970,39 +2970,48 @@
   }
 
   function buildInstrTable(c) {
-    // Collect unique instructor names from lecture-type sections only (exclude DIS/LAB TAs)
-    const instrMap = {}; // last name → full display name(s)
-    const lectureSections = c.sections.filter(s => LECTURE_TYPES.has(s.typeCode));
-    // Fall back to all sections if no lecture-type sections exist
-    const sectionsToUse = lectureSections.length > 0 ? lectureSections : c.sections;
-    sectionsToUse.forEach(s => {
-      s.instructors.forEach(instr => {
-        const ln = extractLastName(instr);
-        if (!instrMap[ln]) instrMap[ln] = instr;
-      });
-    });
+    // CS 199 lists independently staffed offerings under lab and arranged section types.
+    const useAllSections = c.subject === 'CS' && c.number === '199';
+    const lectures = c.sections.filter(section => LECTURE_TYPES.has(section.typeCode));
+    const sections = useAllSections || !lectures.length ? c.sections : lectures;
+    const instructorsByKey = new Map();
+    for (const section of sections) {
+      for (const name of section.instructors) {
+        const key = useAllSections ? name : extractLastName(name);
+        if (!instructorsByKey.has(key)) instructorsByKey.set(key, name);
+      }
+    }
+    const instructors = [...instructorsByKey.values()];
+    const lastNameCounts = new Map();
+    for (const name of instructors) {
+      const lastName = extractLastName(name);
+      lastNameCounts.set(lastName, (lastNameCounts.get(lastName) || 0) + 1);
+    }
 
     const tbody = document.getElementById('instr-tbody');
-    const rows = Object.entries(instrMap);
 
-    if (!rows.length) {
+    if (!instructors.length) {
       tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted);font-size:0.8rem;padding:12px">No instructor data available</td></tr>';
       return;
     }
 
-    tbody.innerHTML = rows.map(([ln, displayName]) => {
+    tbody.innerHTML = instructors.map(displayName => {
+      const ln = extractLastName(displayName);
       const gk = `${c.subject} ${c.number} ${ln}`;
       const gData = lookupGpaForCourse(c, ln);
+      // GPA data is keyed by surname, so a shared match cannot identify either instructor.
+      const ambiguousGpa = gData && lastNameCounts.get(ln) > 1;
       let gpaCell, studCell;
 
-      if (gData) {
+      if (gData && !ambiguousGpa) {
         const cls = gpaColorClass(gData.gpa);
         gpaCell = `<span class="gpa-clickable badge ${cls}"
           data-gpa-key="${escapeHtml(gk)}" data-last-name="${escapeHtml(ln)}"
           onclick="toggleGradeSheet(this.dataset.gpaKey, this.dataset.lastName)">${gData.gpa.toFixed(2)} <span style="font-size:0.6rem;opacity:0.7">▾</span></span>`;
         studCell = `<span class="gpa-students">${gData.students.toLocaleString()} students</span>`;
       } else {
-        gpaCell = `<span style="color:var(--muted);font-size:0.76rem">No history</span>`;
+        const label = ambiguousGpa ? 'GPA match ambiguous' : 'No history';
+        gpaCell = `<span style="color:var(--muted);font-size:0.76rem">${label}</span>`;
         studCell = `<span class="gpa-students">—</span>`;
       }
 

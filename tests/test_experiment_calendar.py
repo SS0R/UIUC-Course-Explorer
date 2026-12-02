@@ -191,7 +191,7 @@ assert(list.includes('CRN 100') && list.includes('CRN 200'), 'CRNs visible for m
 
     def test_rmp_links_use_school_filter_and_expand_name_order(self):
         html = (ROOT / 'index.html').read_text()
-        start = html.index('  function rmpSearchUrl(')
+        start = html.index('  const LECTURE_TYPES')
         end = html.index('  function toggleGradeSheet(', start)
         self.run_calendar(html[start:end] + r'''
 const base='https://www.ratemyprofessors.com/search/professors/1112';
@@ -204,12 +204,63 @@ assert(rmpSearchUrl('')===base, 'Missing name falls back to school search');
 assert(decodeURIComponent(rmpSearchUrl("O'Neil & García, S").split('?q=')[1])==="O'Neil & García", 'Special characters safely encoded');
 const elements={};
 const document={getElementById:id=>elements[id]||(elements[id]={innerHTML:''})};
-const LECTURE_TYPES=new Set(['LEC']);
 function extractLastName(name){return name.split(',')[0].toLowerCase();}
 function lookupGpaForCourse(){return null;}
 buildInstrTable({subject:'TEST',number:'100',sections:[meeting({instructors:['Kang, S']})]});
 assert(elements['instr-tbody'].innerHTML.includes(base+'?q=Kang'), 'Rendered instructor link uses corrected URL');
 assert(elements['instr-tbody'].innerHTML.includes('Search RMP'), 'Link clearly describes search behavior');
+''')
+
+    def test_instructor_table_section_rules_and_gpa(self):
+        html = (ROOT / 'index.html').read_text()
+        start = html.index('  const LECTURE_TYPES')
+        end = html.index('  function toggleGradeSheet(', start)
+        self.run_calendar(html[start:end] + r'''
+const tbody = {innerHTML: ''};
+const document = {getElementById: () => tbody};
+function extractLastName(name) { return name.split(',')[0].toLowerCase(); }
+function lookupGpaForCourse(course, name) {
+  if (course.subject === 'STAT') return {
+    lee: {gpa: 3.01, students: 501},
+    unger: {gpa: 3.46, students: 3555},
+    yu: {gpa: 3.46, students: 5173}
+  }[name];
+  return name === 'nowak' ? null : {gpa: 3.25, students: 30};
+}
+function gpaColorClass() { return 'b-green'; }
+function instructorNames() {
+  return Array.from(tbody.innerHTML.matchAll(/class="instr-name">([^<]+)/g), match => match[1]);
+}
+
+buildInstrTable({subject: 'STAT', number: '400', sections: [
+  meeting({typeCode: 'DIS', instructors: ['Lee, Y', 'Yu, Z', 'Wei, R']}),
+  meeting({typeCode: 'LEC', instructors: ['Lee, H', 'Unger, D', 'Yu, A']}),
+  meeting({typeCode: 'LAB', instructors: ['Wang, C']}),
+]});
+assert(instructorNames().join(';') === 'Lee, H;Unger, D;Yu, A', 'Keep only the STAT 400 lecturers');
+assert((tbody.innerHTML.match(/data-gpa-key="STAT 400 /g) || []).length === 3,
+  'All three lecturers retain clickable GPA history even when TAs share their surnames');
+assert(tbody.innerHTML.includes('3.01') && tbody.innerHTML.includes('501 students'),
+  'Show Lee’s GPA and student count');
+
+const standaloneLab = meeting({typeCode: 'LAB', instructors: ['Wang, C']});
+buildInstrTable({subject: 'CHEM', number: '100', sections: [standaloneLab]});
+assert(instructorNames().join(';') === 'Wang, C', 'Keep instructors for courses without lecture sections');
+
+buildInstrTable({subject: 'CS', number: '199', sections: [
+  meeting({typeCode: 'LCD', instructors: ['Challen, G']}),
+  meeting({typeCode: 'LBD', instructors: ['Lewis, C']}),
+  meeting({typeCode: 'LAB', instructors: ['Erickson, J', 'Solomon, B']}),
+  meeting({typeCode: 'E3', isTBA: true, instructors: ['Nowak, M', 'Lewis, C']}),
+  meeting({typeCode: 'ONL', instructors: ['Lewis, T']}),
+]});
+assert(instructorNames().join(';') === 'Challen, G;Lewis, C;Erickson, J;Solomon, B;Nowak, M;Lewis, T',
+  'Include every section instructor once and keep distinct instructors with the same surname');
+assert((tbody.innerHTML.match(/GPA match ambiguous/g) || []).length === 2,
+  'Shared surname GPA is ambiguous for both instructors');
+assert((tbody.innerHTML.match(/data-gpa-key="CS 199 challen"/g) || []).length === 1,
+  'An unambiguous GPA still opens the grade distribution');
+assert(tbody.innerHTML.includes('No history'), 'Instructors without GPA history remain visible');
 ''')
 
     def test_all_inline_scripts_parse(self):
