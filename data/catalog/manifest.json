@@ -2,16 +2,16 @@
   "schemaVersion": 1,
   "terms": {
     "2027-sp": {
-      "file": "2027-sp-7335a167dcd55f3b.json",
-      "sha256": "7335a167dcd55f3b6146cec7e8de45fd40a2a63f8f0f6fafd7dc2f0302ffeccd",
-      "updatedAt": "2026-12-02T02:36:44+00:00",
-      "fullRefreshedAt": "2026-12-02T02:29:51+00:00",
-      "fetchStartedAt": "2026-12-02T02:29:51+00:00",
-      "fetchFinishedAt": "2026-12-02T02:36:44+00:00",
+      "file": "2027-sp-3e7765f10d06f0a9.json",
+      "sha256": "3e7765f10d06f0a9a6600ac8c8962527737453e94bb0b090037accf1a37b96cc",
+      "updatedAt": "2026-12-12T04:40:35+00:00",
+      "fullRefreshedAt": "2026-12-12T04:33:44+00:00",
+      "fetchStartedAt": "2026-12-12T04:33:44+00:00",
+      "fetchFinishedAt": "2026-12-12T04:40:35+00:00",
       "year": 2027,
       "term": "spring",
-      "courses": 4539,
-      "sections": 11920
+      "courses": 4541,
+      "sections": 11936
     },
     "2026-fa": {
       "file": "2026-fa-2a5f727a4d1aac51.json",
@@ -1706,13 +1706,13 @@
     }
   ],
   "courseHistory": {
-    "file": "course-history-cca55744ab68ddec.json",
-    "sha256": "cca55744ab68ddeccbb7742f8254968ee0457e0119addb515aecab7afca0852e",
+    "file": "course-history-44ec911bf815e104.json",
+    "sha256": "44ec911bf815e1041bcff6e5b2f01844cf2cca671d31197793cabee7e3447872",
     "coverageStart": "2004-fa"
   },
   "courseOfferings": {
-    "file": "course-offerings-6bd3a6c30ac313fb.json",
-    "sha256": "6bd3a6c30ac313fbbde1ed2a5c9fa12e19a4155aa97f465668c6a84abb64130d",
+    "file": "course-offerings-46c849c072f9fa9f.json",
+    "sha256": "46c849c072f9fa9f53bb0ff83e464c9ea073854e03f5024d5e2bd4d70d71f278",
     "coverageStart": "2004-fa"
   }
 }
