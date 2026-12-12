@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>UIUC Course Explorer</title>
+  <meta name="description" content="Search UIUC courses by semester, instructor, or subject. Compare grade history, check sections, and plan general education requirements." />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <style>
 
@@ -313,6 +314,8 @@
     #sort-picker .custom-select-trigger { padding: 0 8px 0 10px; gap: 10px; border-color: var(--border); font-size: 0.7rem; }
     #sort-picker .custom-select-menu { min-width: 100%; }
     #sort-picker .custom-select-option { min-height: 32px; font-size: 0.75rem; }
+    #gpa-status:not(:empty) + #shared-view-subtitle:not(.planner-instructions) { display: none; }
+    #gpa-status button { border: 0; background: none; font: inherit; color: var(--orange-text); cursor: pointer; text-decoration: underline; }
     #catalog-freshness { color: var(--muted); font-size: 0.65rem; }
 
     /* ── GRID ── */
@@ -783,6 +786,7 @@
     .leg-dot { width: 8px; height: 8px; border-radius: 0; }
 
     /* ── EMPTY / ERROR ── */
+    .more-results { grid-column: 1 / -1; justify-self: center; margin: 6px 0; }
     .state-msg { text-align: center; padding: 64px 20px; color: var(--muted); }
     .section-divider { padding: 10px 4px 6px; font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); border-top: 1px solid var(--border); margin-top: 8px; }
     .state-msg .icon { font-size: 2.4rem; margin-bottom: 14px; }
@@ -848,6 +852,7 @@
       <div class="header-copy">
         <div class="hero-kicker">University of Illinois Urbana-Champaign</div>
         <h1 id="shared-view-title">Course Data Explorer</h1>
+        <div class="hero-sub" id="gpa-status" role="status"></div>
         <p class="hero-sub" id="shared-view-subtitle">Includes GPA history from real grade data.</p>
       </div>
       <div class="header-controls">
@@ -1083,7 +1088,7 @@
       <span id="catalog-freshness"></span>
     </div>
 
-    <div id="load-status">Loading course data…</div>
+    <div id="load-status" role="status">Loading course data…</div>
     <div class="courses-grid" id="courses-grid" style="display:none"></div>
 
   </main>
@@ -1158,12 +1163,13 @@
       error.catalogPending = true;
       throw error;
     }
-    const [res, history] = await Promise.all([
-      fetch(new URL(entry.file, CATALOG_BASE), { signal }),
+    const [data, history] = await Promise.all([
+      fetch(new URL(entry.file, CATALOG_BASE), { signal }).then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status} loading local catalog`);
+        return res.json();
+      }),
       getCourseHistory()
     ]);
-    if (!res.ok) throw new Error(`HTTP ${res.status} loading local catalog`);
-    const data = await res.json();
     if (data.schemaVersion !== 1 || data.year !== Number(yearSelect.value) ||
         data.term !== entry.term || !Array.isArray(data.courses)) {
       throw new Error('Invalid local course snapshot');
@@ -1302,6 +1308,7 @@
 
     applyFilter();
     if (saved.plannerWasVisible && plannerNeeded.size > 0) runPlanner();
+    else if (submittedNeeds) runPlanner(submittedNeeds);
     return true;
   }
 
@@ -1414,8 +1421,8 @@
   // STATE
   // ─────────────────────────────────────────────────────────────────────────
   let courseMap   = Object.create(null); // key = "SUBJECT NUMBER" → { meta, sections[] }
-  let gpaMap      = Object.create(null); // key = "SUBJECT NUMBER LASTNAME" → { gpa, students, dist }
-  let gpaByCourse = Object.create(null); // key = "SUBJECT NUMBER" → [{ lastName, data }]
+  let gpaByCourse = null; // Map of course code → surname → grade history
+  let gpaStatus = 'Loading grade history…';
   let courseKeys  = [];   // ordered list of keys
   let filtered    = [];
   let filteredInstructors = [];
@@ -1431,7 +1438,6 @@
   let activePanelCourse = null;
   let panelHistory      = [];
   let openGpaRow  = null;
-  let gpaDataPromise = null;
   let catalogAbortController = null;
   let loadVersion = 0;
   const semNameMap = { sp: 'spring', su: 'summer', fa: 'fall', wi: 'winter' };
@@ -1454,66 +1460,11 @@
   });
 
   // ─────────────────────────────────────────────────────────────────────────
-  // CSV PARSER  (handles quoted fields with commas and semicolons inside)
-  // ─────────────────────────────────────────────────────────────────────────
-  function forEachCSVRow(text, callback) {
-    const firstBreak = text.indexOf('\n');
-    if (firstBreak < 0) return;
-    const headers = splitCSVLine(text.slice(0, firstBreak)).map(h => h.trim());
-
-    // Process one row at a time. This avoids retaining a second copy of the whole
-    // file plus tens of thousands of temporary row objects during startup.
-    let start = firstBreak + 1;
-    while (start < text.length) {
-      let end = text.indexOf('\n', start);
-      if (end < 0) end = text.length;
-      const line = text.slice(start, end).trim();
-      start = end + 1;
-      if (!line) continue;
-      const vals = splitCSVLine(line);
-      const row = Object.create(null);
-      headers.forEach((h, idx) => { row[h] = (vals[idx] || '').trim(); });
-      callback(row);
-    }
-  }
-
-  function splitCSVLine(line) {
-    const result = [];
-    let cur = '';
-    let inQ = false;
-    for (let i = 0; i < line.length; i++) {
-      const c = line[i];
-      if (c === '"') {
-        if (inQ && line[i+1] === '"') { cur += '"'; i++; }
-        else { inQ = !inQ; }
-      } else if (c === ',' && !inQ) {
-        result.push(cur); cur = '';
-      } else {
-        cur += c;
-      }
-    }
-    result.push(cur);
-    return result;
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
   // GPA HELPERS
   // ─────────────────────────────────────────────────────────────────────────
   const SUBJECT_CODES = new Set(['AAS','ABE','ACCY','ACE','ACES','ADV','AE','AFAS','AFRO','AFST','AGCM','AGED','AHS','AIS','ALEC','ANSC','ANTH','ARAB','ARCH','ART','ARTD','ARTE','ARTF','ARTH','ARTJ','ARTS','ASRM','ASST','ASTR','ATMS','BADM','BASQ','BCOG','BCS','BDI','BIOC','BIOE','BIOP','BSE','BTW','BUS','CB','CDB','CEE','CHBE','CHEM','CHIN','CHP','CI','CIC','CLCV','CLE','CMN','CPSC','CS','CSE','CW','CWL','CZCH','DANC','DTX','EALC','ECE','ECON','EDPR','EDUC','EIL','ENG','ENGL','ENSU','ENVS','EPOL','EPSY','ERAM','ES','ESE','ESL','ETMA','EURO','EXP','FAA','FIN','FR','FSHN','GC','GEOL','GER','GGIS','GLBL','GMC','GRK','GRKM','GSD','GWS','HBSE','HDFS','HEBR','HIST','HK','HNDI','HORT','HT','HUM','IB','IE','INFO','IS','ITAL','JAPN','JOUR','JS','KOR','LA','LAS','LAST','LAT','LAW','LCTL','LEAD','LER','LING','LLS','MACS','MATH','MBA','MCB','MDIA','MDVL','ME','MICR','MILS','MIP','MSE','MUS','MUSC','MUSE','NE','NEUR','NPRE','NRES','NS','NUTR','PATH','PERS','PHIL','PHYS','PLPA','POL','PORT','PS','PSM','PSYC','QUEC','REES','REL','RHET','RST','RUSS','SAME','SBC','SCAN','SE','SHS','SLAV','SLCL','SOC','SOCW','SPAN','SPED','STAT','SWAH','TAM','TE','THEA','TMGT','TRST','TURK','UKR','UP','VCM','VM','WLOF','WRIT']);
 
   const GRADE_COLS = ['A+','A','A-','B+','B','B-','C+','C','C-','D+','D','D-','F'];
-  const GRADE_POINTS = { 'A+':4.0,'A':4.0,'A-':3.67,'B+':3.33,'B':3.0,'B-':2.67,
-                         'C+':2.33,'C':2.0,'C-':1.67,'D+':1.33,'D':1.0,'D-':0.67,'F':0.0 };
-
-  function calcGPA(row) {
-    let total = 0, students = 0;
-    GRADE_COLS.forEach(g => {
-      const n = parseInt(row[g]) || 0;
-      total += n * GRADE_POINTS[g];
-      students += n;
-    });
-    return students > 0 ? { gpa: total / students, students } : null;
-  }
 
   function extractLastName(name) {
     // Format: "Last, First" or "LastName, F" → return lowercase last name
@@ -1521,30 +1472,20 @@
   }
 
   function lookupGpa(subject, number, ln) {
-    // Exact match first
-    const exact = gpaMap[`${subject} ${number} ${ln}`];
-    if (exact) return exact;
-    const courseKey = `${subject} ${number}`;
-    const courseEntries = gpaByCourse[courseKey] || [];
-    const tokens = ln.split(' ');
-    if (tokens.length > 1) {
-      // Try just the first word
-      const first = gpaMap[`${subject} ${number} ${tokens[0]}`];
+    const instructors = gpaByCourse?.get(`${subject} ${number}`);
+    if (!instructors) return null;
+    if (instructors.has(ln)) return instructors.get(ln);
+    if (ln.includes(' ')) {
+      const first = instructors.get(ln.split(' ')[0]);
       if (first) return first;
-      // Prefix match: handles truncation mismatches like "bahreini esfaha" vs "bahreini esfahani"
-      for (const entry of courseEntries) {
-        if (ln.startsWith(entry.lastName) || entry.lastName.startsWith(ln)) return entry.data;
-      }
     } else {
-      // ln is a single word — look for any gpaMap key that starts with it (multi-word gpa last name)
-      const prefix = `${ln} `;
-      for (const entry of courseEntries) {
-        if (entry.lastName.startsWith(prefix)) return entry.data;
+      for (const [name, data] of instructors) {
+        if (name.startsWith(ln + ' ')) return data;
       }
-      // Prefix match: handles truncation where gpa last name is a truncated version of ln
-      for (const entry of courseEntries) {
-        if (ln.startsWith(entry.lastName) || entry.lastName.startsWith(ln)) return entry.data;
-      }
+    }
+    // The catalog sometimes truncates multi-word surnames.
+    for (const [name, data] of instructors) {
+      if (ln.startsWith(name) || name.startsWith(ln)) return data;
     }
     return null;
   }
@@ -1565,65 +1506,76 @@
   // ─────────────────────────────────────────────────────────────────────────
   // LOAD & PROCESS DATA
   // ─────────────────────────────────────────────────────────────────────────
-  async function fetchText(url, options) {
-    const res = await fetch(url, options);
-    if (!res.ok) throw new Error(`HTTP ${res.status} loading ${url}`);
-    return res.text();
-  }
+  function loadGradeHistory() {
+    const status = document.getElementById('gpa-status');
+    gpaStatus = 'Loading grade history…';
+    status.textContent = gpaStatus;
+    refreshGrades();
+    let worker;
+    const timeout = setTimeout(() => finish(null, 'Request timed out'), 60000);
 
-  function buildGpaData(gpaText) {
-    const nextGpaMap = Object.create(null);
-    const nextGpaByCourse = Object.create(null);
-    const gpaTemp = Object.create(null);
-
-    forEachCSVRow(gpaText, row => {
-      if (!row['Subject'] || !row['Number']) return;
-      const subject = row['Subject'].trim();
-      const number = row['Number'].trim();
-      const courseKey = `${subject} ${number}`;
-      const lastNames = (row['Primary Instructor'] || '')
-        .split(';').map(s => extractLastName(s)).filter(Boolean);
-      const res = calcGPA(row);
-      if (!res) return;
-
-      lastNames.forEach(ln => {
-        const key = `${courseKey} ${ln}`;
-        if (!gpaTemp[key]) {
-          const dist = Object.create(null);
-          GRADE_COLS.forEach(g => { dist[g] = 0; });
-          gpaTemp[key] = { courseKey, lastName: ln, sumWeighted: 0, students: 0, dist };
-        }
-        const aggregate = gpaTemp[key];
-        aggregate.sumWeighted += res.gpa * res.students;
-        aggregate.students += res.students;
-        GRADE_COLS.forEach(g => { aggregate.dist[g] += parseInt(row[g]) || 0; });
-      });
-    });
-
-    Object.keys(gpaTemp).forEach(key => {
-      const aggregate = gpaTemp[key];
-      if (aggregate.students === 0) return;
-      const data = {
-        gpa: aggregate.sumWeighted / aggregate.students,
-        students: aggregate.students,
-        dist: aggregate.dist
-      };
-      nextGpaMap[key] = data;
-      (nextGpaByCourse[aggregate.courseKey] ||= []).push({ lastName: aggregate.lastName, data });
-    });
-    return { gpaMap: nextGpaMap, gpaByCourse: nextGpaByCourse };
-  }
-
-  function getGpaData() {
-    if (!gpaDataPromise) {
-      gpaDataPromise = fetchText(GPA_URL)
-        .then(buildGpaData)
-        .catch(error => {
-          gpaDataPromise = null;
-          throw error;
-        });
+    function finish(byCourse, error) {
+      clearTimeout(timeout);
+      worker?.terminate();
+      gpaByCourse = byCourse;
+      gpaStatus = byCourse ? '' : 'Grade history unavailable';
+      status.textContent = gpaStatus;
+      if (!byCourse) {
+        console.warn('Could not load grade history.', error);
+        const retry = document.createElement('button');
+        retry.textContent = 'Retry';
+        retry.onclick = loadGradeHistory;
+        status.append(' ', retry);
+      }
+      // The user may already be browsing a different semester.
+      if (byCourse) courseKeys.forEach(key => summarizeGrades(courseMap[key]));
+      refreshGrades();
     }
-    return gpaDataPromise;
+
+    try {
+      worker = new Worker(new URL('gpa-worker.js', document.baseURI));
+      worker.onmessage = ({ data }) => finish(data.byCourse || null, data.error);
+      worker.onerror = event => finish(null, event.message);
+      worker.onmessageerror = () => finish(null, 'Invalid grade data');
+      worker.postMessage(GPA_URL);
+    } catch (error) {
+      finish(null, error);
+    }
+  }
+
+  function summarizeGrades(c) {
+    c._gpa = c._pctA = null;
+    c._gpaStudents = 0;
+    if (!gpaByCourse) return;
+    let best = null, totalStudents = 0, totalA = 0;
+    for (const name of c._lastNames) {
+      const data = lookupGpaForCourse(c, name);
+      if (!data) continue;
+      if (!best || data.students > best.students) best = data;
+      totalStudents += data.students;
+      totalA += data.dist['A+'] + data.dist.A;
+    }
+    c._gpa = best ? best.gpa : null;
+    c._gpaStudents = totalStudents;
+    c._pctA = totalStudents ? totalA / totalStudents : null;
+  }
+
+  function refreshGrades() {
+    if (!courseKeys.length) return;
+    if (gpaByCourse && ['gpa', 'gpa_asc', 'pct_a', 'pct_a_asc', 'students'].includes(activeSortVal)) {
+      applyFilter();
+    } else {
+      // Keep focus, expanded results and random order while grades arrive.
+      for (const el of document.querySelectorAll('.card-grade-summary')) {
+        el.innerHTML = gradeSummary(courseMap[el.dataset.course]);
+      }
+    }
+    const current = courseMap[activePanelCourse];
+    if (current) {
+      renderPanelMeta(current);
+      buildInstrTable(current, gpaStatus);
+    }
+    if (gpaByCourse && submittedNeeds) runPlanner(submittedNeeds);
   }
 
   async function loadData() {
@@ -1633,12 +1585,9 @@
     setLoadBar(0.1);
     setStatus('Fetching course catalog…');
 
-    let catalog, gpaData;
+    let catalog;
     try {
-      [catalog, gpaData] = await Promise.all([
-        fetchCatalog(catalogAbortController.signal),
-        getGpaData()
-      ]);
+      catalog = await fetchCatalog(catalogAbortController.signal);
       if (myVersion !== loadVersion) return false;
       setLoadBar(0.5);
       setStatus('Parsing data…');
@@ -1649,8 +1598,6 @@
     }
 
     setLoadBar(0.7);
-    gpaMap = gpaData.gpaMap;
-    gpaByCourse = gpaData.gpaByCourse;
     newCourseHistoryAvailable = catalog.historyAvailable;
 
     // ── Process course catalog ──
@@ -1663,47 +1610,21 @@
     setLoadBar(0.9);
     setStatus('Building index…');
 
-    // Pre-compute per-course GPA summary for cards
     courseKeys.forEach(key => {
       const c = courseMap[key];
       c._sameAsTargets = findSameAsTargets(c.desc);
-      // Collect all instructor last names across sections
-      const lastNameSet = new Set();
-      c.sections.forEach(s => {
-        s.instructors.forEach(instr => {
-          lastNameSet.add(extractLastName(instr));
-        });
-      });
-      // Find best GPA data for any instructor (with Same As fallback)
-      let bestGpa = null, totalStudents = 0;
-      const matchedGpaData = [];
-      lastNameSet.forEach(ln => {
-        const gData = lookupGpaForCourse(c, ln);
-        if (gData) {
-          matchedGpaData.push(gData);
-          totalStudents += gData.students;
-          if (!bestGpa || gData.students > bestGpa.students) bestGpa = gData;
-        }
-      });
-      c._gpa = bestGpa ? bestGpa.gpa : null;
-      c._gpaStudents = totalStudents;
-      c._lastNames = [...lastNameSet];
-      // Aggregate grade distribution across all instructors for this course
-      let totalA = 0, totalGraded = 0;
-      matchedGpaData.forEach(gData => {
-        if (gData.dist) {
-          totalA += gData.dist['A+'] || 0;
-          totalA += gData.dist['A']  || 0;
-          GRADE_COLS.forEach(g => { totalGraded += gData.dist[g] || 0; });
-        }
-      });
-      c._pctA = totalGraded > 0 ? totalA / totalGraded : null;
+      const instructors = new Set();
+      for (const section of c.sections) {
+        for (const name of section.instructors) instructors.add(name);
+      }
+      c._searchInstructors = [...instructors].join('\u0000').toUpperCase();
+      c._lastNames = new Set([...instructors].map(extractLastName));
+      summarizeGrades(c);
 
       // Cache values used by every keystroke/filter change so filtering only
       // performs cheap scalar and set comparisons.
       c._courseNumber = Number.parseInt(c.number, 10);
       c._creditBuckets = creditBuckets(c.credits);
-      c._isHalfCredit = isHalfCredit(c.credits);
       c._halfIntBuckets = halfIntBuckets(c.credits);
       c._hasOnline = c.sections.some(isOnlineSection);
       c._hasInPerson = c.sections.some(s => !isOnlineSection(s));
@@ -1711,10 +1632,6 @@
       c._genedLabels = GENED_FILTERS.filter(g => g.match(c.gened)).map(g => g.label);
       c._searchName = c.name.toUpperCase();
       c._searchDesc = c.desc.toUpperCase();
-      c._searchInstructors = c.sections
-        .map(s => s.instructors.join('\u0000'))
-        .join('\u0000')
-        .toUpperCase();
       c._isSeminar = /seminar/i.test(c.name);
       c._isInternship = /internship/i.test(c.name);
       c._isIndependentStudy = /(?:independent|individual) study/i.test(c.name);
@@ -1732,14 +1649,19 @@
     courseKeys.forEach(key => { courseMap[key]._hasPrereq = hasPrereq(courseMap[key]); });
 
     setLoadBar(1.0);
-    filtered = [...courseKeys];
     buildGenEdChips();
     buildCreditChips();
     buildOtherChips();
     updateHalfChipState();
-    renderGrid();
+    // Semester changes restore filters and render once in onSemesterChange.
+    if (!pendingSemesterViewState) {
+      applyFilter();
+      if (submittedNeeds) runPlanner(submittedNeeds);
+    }
 
-    setTimeout(() => { document.getElementById('load-bar').style.opacity = '0'; }, 600);
+    setTimeout(() => {
+      if (myVersion === loadVersion) document.getElementById('load-bar').style.opacity = '0';
+    }, 600);
     document.getElementById('load-status').style.display = 'none';
     setFiltersOpen(filtersOpen);
     document.getElementById('courses-grid').style.display = 'grid';
@@ -2134,10 +2056,11 @@
   searchInput.addEventListener('input', () => {
 
     clearTimeout(searchDebounce);
-    searchDebounce = setTimeout(doSearch, 180);
+    searchDebounce = setTimeout(doSearch, 100);
   });
 
   function doSearch() {
+    clearTimeout(searchDebounce);
     applyFilter();
   }
 
@@ -2193,6 +2116,7 @@
       if (bv === null) return -1;
       return direction * (av - bv);
     };
+    if (activeSortVal === 'alpha' || keys.length < 2) return keys;
     const copy = [...keys];
     if (activeSortVal === 'gpa')      copy.sort((a, b) => nullsLast(a, b, '_gpa'));
     else if (activeSortVal === 'gpa_asc') copy.sort((a, b) => nullsLast(a, b, '_gpa', 1));
@@ -2206,7 +2130,6 @@
         [copy[i], copy[j]] = [copy[j], copy[i]];
       }
     }
-    // 'alpha' keeps original order (courseKeys is already sorted A→Z)
     return copy;
   }
 
@@ -2357,10 +2280,6 @@
     return [...out];
   }
 
-  function isHalfCredit(credits) {
-    return /\b\d+\.5\b/.test(credits || '');
-  }
-
   // Returns the integer bucket(s) that correspond to the X in each X.5 value
   function halfIntBuckets(credits) {
     const out = new Set();
@@ -2374,10 +2293,8 @@
   function buildCreditChips() {
     const intBuckets = ['0','1','2','3','4','5+'];
     const used = new Set();
-    let anyHalf = false;
     Object.values(courseMap).forEach(c => {
-      creditBuckets(c.credits).forEach(b => used.add(b));
-      if (isHalfCredit(c.credits)) anyHalf = true;
+      c._creditBuckets.forEach(b => used.add(b));
     });
     const group = document.getElementById('credit-filter-group');
     intBuckets.filter(b => used.has(b)).forEach(b => {
@@ -2520,7 +2437,7 @@
     if (hasPrereqRequirement(c.desc)) return true;
     // Inherit only from explicit catalog aliases, never credit exclusions or
     // other incidental course mentions (e.g. TE 460's reference to TE 360).
-    const refs = findSameAsTargets(c.desc);
+    const refs = [...c._sameAsTargets];
     const refRe = /\bSee\s+([A-Z]{2,5})\s+(\d{3,4})\b/g;
     let m;
     while ((m = refRe.exec(c.desc)) !== null) {
@@ -2557,7 +2474,8 @@
 
   function applyFilter() {
     const q = document.getElementById('search-input').value.trim().replace(/\s+/g, ' ').toUpperCase();
-    const searchRanks = new Map();
+    // Group by relevance during the scan so each tier only needs the selected sort.
+    const tiers = Array.from({ length: 7 }, () => []);
     const selectedLevels = [...activeLevels].map(Number);
     const selectedCredits = intCreditsSelected();
     const selectedCreditSet = new Set(selectedCredits);
@@ -2572,10 +2490,6 @@
     const requireNewCourse = activeOther.has('new_this_semester');
     const requireOnline = activeFormats.has('online');
     const requireInPerson = activeFormats.has('inperson');
-
-    filtered = [];
-    filteredInstructors = [];
-    filteredDescriptions = [];
 
     courseKeys.forEach(key => {
       const c = courseMap[key];
@@ -2593,7 +2507,7 @@
       // credit hour filter
       if (activeCredits.size > 0) {
         const intMatch = c._creditBuckets.some(bucket => selectedCreditSet.has(bucket));
-        const halfMatch = includeHalfCredits && c._isHalfCredit &&
+        const halfMatch = includeHalfCredits &&
           c._halfIntBuckets.some(bucket => selectedCreditSet.has(bucket));
         if (!intMatch && !halfMatch) return;
       }
@@ -2619,32 +2533,13 @@
         if (!match) return;
       }
 
-      if (q) {
-        const rank = searchMatchRank(c, key, q);
-        if (rank === null) return;
-        searchRanks.set(key, rank);
-        if (rank <= 2) {
-          filtered.push(key);
-        } else if (rank <= 4) {
-          filteredInstructors.push(key);
-        } else {
-          filteredDescriptions.push(key);
-        }
-      } else {
-        filtered.push(key);
-      }
+      const rank = q ? searchMatchRank(c, key, q) : 0;
+      if (rank !== null) tiers[rank].push(key);
     });
 
-    filtered = sortKeys(filtered);
-    filteredInstructors = sortKeys(filteredInstructors);
-    filteredDescriptions = sortKeys(filteredDescriptions);
-    if (q) {
-      // Preserve the chosen sort within each relevance tier.
-      const byRelevance = (a, b) => searchRanks.get(a) - searchRanks.get(b);
-      filtered.sort(byRelevance);
-      filteredInstructors.sort(byRelevance);
-      filteredDescriptions.sort(byRelevance);
-    }
+    filtered = sortKeys(tiers[0]).concat(sortKeys(tiers[1]), sortKeys(tiers[2]));
+    filteredInstructors = sortKeys(tiers[3]).concat(sortKeys(tiers[4]));
+    filteredDescriptions = sortKeys(tiers[5]).concat(sortKeys(tiers[6]));
     renderGrid();
   }
 
@@ -2658,20 +2553,22 @@
     return 'b-red';
   }
 
-  function renderCourseCard(key, i) {
-    const c = courseMap[key];
+  function gradeSummary(c) {
+    if (gpaStatus) return gpaStatus;
     const gpaClass = gpaColorClass(c._gpa);
     const metrics = [];
     if (Number.isFinite(c._gpa)) metrics.push(`<span class="card-metric">GPA <strong class="card-metric-value ${gpaClass}">${c._gpa.toFixed(2)}</strong></span>`);
     if (Number.isFinite(c._pctA)) metrics.push(`<span class="card-metric"><strong class="card-metric-value">${(c._pctA * 100).toFixed(1)}%</strong> earned 4.0</span>`);
-    const gradeSummary = metrics.length ? metrics.join('<span class="card-stat-divider" aria-hidden="true">·</span>') : '<span class="card-no-history">No grade history</span>';
+    return metrics.length ? metrics.join('<span class="card-stat-divider" aria-hidden="true">·</span>') : '<span class="card-no-history">No grade history</span>';
+  }
+
+  function renderCourseCard(key, instructorQuery) {
+    const c = courseMap[key];
     const credits = c.credits ? `<span class="card-credits">${escapeHtml(c.credits)} hr</span>` : '';
 
     const genedBadges = c._genedLabels.map(label => `<span class="badge b-blue">${escapeHtml(label)}</span>`).join('');
-    const query = document.getElementById('search-input').value.trim().replace(/\s+/g, ' ').toUpperCase();
-    const rank = query ? searchMatchRank(c, key, query) : null;
-    const instructorMatches = rank === 3 || rank === 4
-      ? [...new Set(c.sections.flatMap(s => s.instructors))].filter(name => name.toUpperCase().includes(query))
+    const instructorMatches = instructorQuery
+      ? [...new Set(c.sections.flatMap(s => s.instructors))].filter(name => name.toUpperCase().includes(instructorQuery))
       : [];
     const matchNote = instructorMatches.length > 0
       ? `<div class="card-match">Instructor match: ${escapeHtml(instructorMatches.join('; '))}</div>`
@@ -2688,7 +2585,7 @@
       ${matchNote}
       <div class="card-desc">${escapeHtml(c.desc || 'No description available.')}</div>
       <div class="card-bottom">
-        <div class="card-grade-summary">${gradeSummary}</div>
+        <div class="card-grade-summary" data-course="${escapeHtml(key)}">${gradeSummary(c)}</div>
         ${genedBadges ? `<div class="card-footer" aria-label="General education requirements">${genedBadges}</div>` : ''}
       </div>
     </div>`;
@@ -2708,31 +2605,44 @@
       return;
     }
 
-    const BATCH = 120;
-    const q = document.getElementById('search-input').value.trim().replace(/\s+/g, ' ');
+    const batch = 24;
+    const q = searchInput.value.trim().replace(/\s+/g, ' ');
     const sections = [
       { label: 'Title, number, and subject abbreviation matches', keys: filtered },
-      { label: 'Instructor matches', keys: filteredInstructors },
+      { label: 'Instructor matches', keys: filteredInstructors, instructorQuery: q.toUpperCase() },
       { label: 'Description matches', keys: filteredDescriptions }
     ];
-    let html = '';
-    let offset = 0;
-    for (const { label, keys } of sections) {
+    grid.replaceChildren();
+    for (const { label, keys, instructorQuery } of sections) {
       if (!keys.length) continue;
       if (q) {
-        html += `<div class="section-divider" style="grid-column:1/-1">${label} for "${escapeHtml(q)}" · ${keys.length.toLocaleString()}</div>`;
+        const heading = document.createElement('div');
+        heading.className = 'section-divider';
+        heading.style.gridColumn = '1 / -1';
+        heading.textContent = `${label} for "${q}" · ${keys.length.toLocaleString()}`;
+        grid.append(heading);
       }
-      const shown = keys.slice(0, BATCH);
-      html += shown.map((key, i) => renderCourseCard(key, offset + i)).join('');
-      offset += shown.length;
-      if (keys.length > BATCH) {
-        html += `<div class="state-msg" style="grid-column:1/-1; padding:30px 20px;">
-          <p>Showing first ${BATCH} of ${keys.length.toLocaleString()} ${q ? label.toLowerCase() : 'results'}. Refine your search to narrow down.</p>
-        </div>`;
+      const more = document.createElement('button');
+      more.className = 'view-nav-btn more-results';
+      more.type = 'button';
+      grid.append(more);
+      let shown = 0;
+      function appendBatch() {
+        const previous = more.previousElementSibling;
+        const next = keys.slice(shown, shown + batch);
+        more.insertAdjacentHTML('beforebegin', next.map(key => renderCourseCard(key, instructorQuery)).join(''));
+        if (shown) previous.nextElementSibling.focus();
+        shown += next.length;
+        if (shown === keys.length) {
+          more.remove();
+        } else {
+          more.textContent = `Show more · ${shown.toLocaleString()} of ${keys.length.toLocaleString()}`;
+          more.setAttribute('aria-label', `${more.textContent} ${q ? label.toLowerCase() : 'courses'} shown`);
+        }
       }
+      more.onclick = appendBatch;
+      appendBatch();
     }
-
-    grid.innerHTML = html;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2753,7 +2663,18 @@
     renderPanel(key);
   }
 
+  function renderPanelMeta(c) {
+    const gpaStr = c._gpa !== null ? c._gpa.toFixed(2) : '—';
+    const pctAStr = c._pctA !== null ? (c._pctA * 100).toFixed(1) + '%' : '—';
+    document.getElementById('panel-meta').innerHTML =
+      `<span class="badge ${gpaColorClass(c._gpa)}">Avg GPA ${gpaStr}</span>
+       <span class="badge b-neutral">4.0: ${pctAStr}</span>
+       ${c.credits ? `<span class="badge b-neutral">${escapeHtml(c.credits)} credit hours</span>` : ''}
+       ${GENED_FILTERS.filter(g => g.match(c.gened)).map(g => `<span class="badge b-blue">${escapeHtml(g.label)}</span>`).join('')}`;
+  }
+
   function renderPanel(key) {
+    stopSectionStatuses();
     ++courseTermNavigation;
     resetOfferedTerms();
     const c = courseMap[key];
@@ -2784,14 +2705,7 @@
     document.getElementById('panel-prereq-btn').style.display       = '';
     document.getElementById('panel-code').textContent = `${c.subject} ${c.number} · ${offeredTermLabel(`${yearSelect.value}-${semSelect.value}`)}`;
     document.getElementById('panel-title').textContent = c.name;
-    // meta
-    const gpaStr = c._gpa !== null ? c._gpa.toFixed(2) : '—';
-    const pctAStr = c._pctA !== null ? (c._pctA * 100).toFixed(1) + '%' : '—';
-    document.getElementById('panel-meta').innerHTML =
-      `<span class="badge ${gpaColorClass(c._gpa)}">Avg GPA ${gpaStr}</span>
-       <span class="badge b-neutral">4.0: ${pctAStr}</span>
-       ${c.credits ? `<span class="badge b-neutral">${escapeHtml(c.credits)} credit hours</span>` : ''}
-       ${GENED_FILTERS.filter(g => g.match(c.gened)).map(g => `<span class="badge b-blue">${escapeHtml(g.label)}</span>`).join('')}`;
+    renderPanelMeta(c);
 
     // description + cross-refs
     const descEl = document.getElementById('panel-desc');
@@ -2799,7 +2713,7 @@
     // Detect "Same as X" / "See X" patterns and make them clickable
 
     // instructors
-    buildInstrTable(c);
+    buildInstrTable(c, gpaStatus);
 
     // sections
     renderSections(c);
@@ -2812,7 +2726,7 @@
   function closePanel() {
     ++courseTermNavigation;
     resetOfferedTerms();
-    ++statusFetchVersion;
+    stopSectionStatuses();
     document.getElementById('prereq-modal').style.display = 'none';
     document.getElementById('overlay').classList.remove('open');
     document.getElementById('detail-panel').classList.remove('open');
@@ -2821,6 +2735,13 @@
     openGpaRow = null;
     activePanelCourse = null;
     panelHistory = [];
+  }
+
+  let sectionObserver = null;
+  function stopSectionStatuses() {
+    ++statusFetchVersion;
+    sectionObserver?.disconnect();
+    sectionObserver = null;
   }
 
   // OFFERED TERMS
@@ -2969,7 +2890,7 @@
     return query ? `${schoolSearch}?q=${encodeURIComponent(query)}` : schoolSearch;
   }
 
-  function buildInstrTable(c) {
+  function buildInstrTable(c, gradeStatus = '') {
     // CS 199 lists independently staffed offerings under lab and arranged section types.
     const useAllSections = c.subject === 'CS' && c.number === '199';
     const lectures = c.sections.filter(section => LECTURE_TYPES.has(section.typeCode));
@@ -3010,7 +2931,7 @@
           onclick="toggleGradeSheet(this.dataset.gpaKey, this.dataset.lastName)">${gData.gpa.toFixed(2)} <span style="font-size:0.6rem;opacity:0.7">▾</span></span>`;
         studCell = `<span class="gpa-students">${gData.students.toLocaleString()} students</span>`;
       } else {
-        const label = ambiguousGpa ? 'GPA match ambiguous' : 'No history';
+        const label = ambiguousGpa ? 'GPA match ambiguous' : gradeStatus || 'No history';
         gpaCell = `<span style="color:var(--muted);font-size:0.76rem">${label}</span>`;
         studCell = `<span class="gpa-students">—</span>`;
       }
@@ -3085,7 +3006,7 @@
   const statusCache = new Map();      // key: `${year}/${sem}/${subj}/${num}/${crn}` → 'open'|'restricted'|'closed'|'unknown'
   const statusRawCache = new Map();   // same key → raw status string for tooltip
   const statusRequestCache = new Map(); // same key → in-flight request Promise
-  let statusFetchVersion = 0;         // bumped on every renderSections — discards stale fetches
+  let statusFetchVersion = 0;
 
   function classifyEnrollmentStatus(raw) {
     if (!raw) return 'unknown';
@@ -3124,18 +3045,14 @@
   }
 
   function loadSectionStatuses(c) {
-    const myVersion = ++statusFetchVersion;
+    const myVersion = statusFetchVersion;
     const year = yearSelect.value;
     const sem = semNameMap[semSelect.value];
     const root = document.getElementById('view-list');
     if (!root) return;
 
-    c.sections.forEach(s => {
-      if (!s.crn) return;
-      const dot = root.querySelector(`.sec-status[data-crn="${s.crn}"]`);
-      if (!dot) return;
-
-      fetchSectionStatus(year, sem, c.subject, c.number, s.crn)
+    function checkStatus(dot) {
+      fetchSectionStatus(year, sem, c.subject, c.number, dot.dataset.crn)
         .then(({ cls, raw }) => {
           if (myVersion !== statusFetchVersion) return; // panel changed — abandon
           dot.classList.remove('sec-status-loading');
@@ -3148,7 +3065,24 @@
           dot.classList.add('sec-status-unknown');
           dot.title = 'Status unavailable (proxy unreachable)';
         });
-    });
+    }
+
+    // A course can have 100+ sections. Fetch only nearby rows, including
+    // repeated meetings whose CRN shares a single in-flight request.
+    const dots = root.querySelectorAll('.sec-status[data-crn]:not([data-crn=""])');
+    if (!window.IntersectionObserver) {
+      dots.forEach(checkStatus);
+      return;
+    }
+    sectionObserver = new IntersectionObserver((entries, observer) => {
+      if (myVersion !== statusFetchVersion) return;
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        observer.unobserve(entry.target);
+        checkStatus(entry.target);
+      }
+    }, { root: document.getElementById('detail-panel'), rootMargin: '300px 0px' });
+    dots.forEach(dot => sectionObserver.observe(dot));
   }
 
   // WEEKLY SECTION CALENDAR
@@ -3427,12 +3361,15 @@
 
     loadSectionStatuses(c);
 
-    renderCourseCalendar(c);
-
+    // Build the weekly layout only if the calendar tab is opened.
+    document.getElementById('view-cal').innerHTML = '';
     switchView('list');
   }
 
   function switchView(v) {
+    if (v === 'cal' && !document.getElementById('view-cal').hasChildNodes()) {
+      renderCourseCalendar(courseMap[activePanelCourse]);
+    }
     document.getElementById('vtbtn-list').classList.toggle('active', v === 'list');
     document.getElementById('vtbtn-cal').classList.toggle('active',  v === 'cal');
     document.getElementById('view-list').style.display = v === 'list' ? 'block' : 'none';
@@ -3444,6 +3381,7 @@
   // ─────────────────────────────────────────────────────────────────────────
   let plannerNeeded = new Map();   // label → count (1 or 2)
   let plannerChipsBuilt = false;
+  let submittedNeeds = null;
   const DOUBLEABLE_GENEDS = new Set([
     'Hum & Arts',
     'Nat Sci & Tech',
@@ -3482,6 +3420,7 @@
     document.getElementById('main-view').style.display = 'none';
     document.getElementById('planner-view').style.display = 'block';
     document.getElementById('shared-view-title').textContent = 'Gen Ed Planner';
+    document.getElementById('shared-view-subtitle').classList.add('planner-instructions');
     document.getElementById('shared-view-subtitle').textContent = 'Click twice on eligible gen eds to require two courses in that category.';
     document.getElementById('shared-view-button-label').textContent = 'Course Data Explorer';
     document.getElementById('shared-view-button-arrow').textContent = '←';
@@ -3494,6 +3433,7 @@
     document.getElementById('planner-view').style.display = 'none';
     document.getElementById('main-view').style.display = 'block';
     document.getElementById('shared-view-title').textContent = 'Course Data Explorer';
+    document.getElementById('shared-view-subtitle').classList.remove('planner-instructions');
     document.getElementById('shared-view-subtitle').textContent = 'Includes GPA history from real grade data.';
     document.getElementById('shared-view-button-label').textContent = 'Gen Ed Planner';
     document.getElementById('shared-view-button-arrow').textContent = '→';
@@ -3651,8 +3591,9 @@
     return deduped;
   }
 
-  function runPlanner() {
-    const needed = new Map(plannerNeeded);
+  function runPlanner(selection = plannerNeeded) {
+    const needed = new Map(selection);
+    submittedNeeds = needed.size ? needed : null;
     const statusEl = document.getElementById('planner-status');
     const gridEl   = document.getElementById('planner-combos-grid');
     const barEl    = document.getElementById('planner-results-bar');
@@ -3670,6 +3611,7 @@
     barEl.style.display = 'none';
 
     setTimeout(() => {
+      if (submittedNeeds !== needed) return;
       const combos = findCombos(needed, 12);
       statusEl.innerHTML = '';
 
@@ -3693,7 +3635,7 @@
         combo.courses.forEach(c => {
           const covered = c._genedLabels.filter(label => needed.has(label))
             .map(label => `<span class="badge b-blue">${escapeHtml(label)}</span>`).join('');
-          const gpaStr = c._gpa ? c._gpa.toFixed(2) : '—';
+          const gpaStr = Number.isFinite(c._gpa) ? c._gpa.toFixed(2) : '—';
           const credBadge = c.credits ? `<span class="badge b-neutral">${escapeHtml(c.credits)} hr</span>` : '';
           html += `<div class="combo-course-row" onclick="openPanel('${c.subject} ${c.number}')">
             <div class="combo-course-top">
@@ -3719,6 +3661,7 @@
   // BOOT
   // ─────────────────────────────────────────────────────────────────────────
   initializeCatalog();
+  loadGradeHistory();
   </script>
 </body>
 </html>

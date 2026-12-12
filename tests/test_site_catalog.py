@@ -15,10 +15,175 @@ ENGINE = shutil.which('node') or (str(JSC) if JSC.exists() else None)
 
 @unittest.skipUnless(ENGINE, 'Install Node.js to run the optional website loader check')
 class SiteCatalogTests(unittest.TestCase):
+    def test_grade_csv_spacing_and_partial_columns(self):
+        worker = (ROOT / 'gpa-worker.js').read_text()
+        harness = r'''
+const csv = [
+  ' Subject , "Number" , A , F , Primary Instructor ',
+  'CS, 101, 3, 1, "Van Dyke, A"',
+  'CS, 101, -1, 0, "Van Dyke, A"',
+  'CS, " " , 1, 0, "Missing, Number"',
+  '   , 102, 2, 0, "Missing, Subject"'
+].join('\r\n');
+const courses = buildGpaData(csv);
+const data = courses.get('CS 101').get('van dyke');
+if (courses.size !== 1 || data.students !== 4 || data.gpa !== 3 || data.dist['A+'] !== 0)
+  throw new Error('Preserve whitespace handling, skip invalid rows and default absent grades to zero');
+(typeof print === 'function' ? print : console.log)('CSV compatibility checks passed');
+'''
+        self.run_javascript('const self = {};\n' + worker + harness, 'CSV compatibility checks passed')
+
+    def test_grade_worker_and_cross_listed_summaries(self):
+        html = (ROOT / 'index.html').read_text()
+        worker = (ROOT / 'gpa-worker.js').read_text()
+        lookup = html[html.index('  function lookupGpa('):html.index('  function loadGradeHistory(')]
+        summary = html[html.index('  function summarizeGrades('):html.index('  function refreshGrades(')]
+        harness = r'''
+const log = typeof print === 'function' ? print : console.log;
+function assert(ok, message) { if (!ok) throw new Error(message); }
+const csv = [
+  'Subject,Number,Title,A+,A,A-,B+,B,B-,C+,C,C-,D+,D,D-,F,W,Primary Instructor',
+  'CS,100,"Intro, ""code""",1,1,0,0,0,0,0,0,0,0,0,0,0,4,"Lee, Jo; Van Dyke, A"',
+  'CS,100,Intro,0,0,0,0,2,0,0,0,0,0,0,0,0,1,"Lee, Jo"',
+  'CS,100,Intro,0,0,0,0,0,0,0,0,0,0,0,0,1,0,"Smith, J"',
+  'CS,100,Intro,0,0,0,0,0,0,0,0,0,0,0,0,0,4,"Jones, X"'
+].join('\r\n');
+let gpaByCourse = null;
+const c = {subject:'ECE', number:'101', _sameAsTargets:['CS 100'], _lastNames:new Set(['lee','smith'])};
+summarizeGrades(c);
+assert(c._gpa === null && c._pctA === null, 'Missing grades must not look like zero');
+gpaByCourse = buildGpaData(csv);
+assert(lookupGpaForCourse(c, 'van').students === 2, 'Multiple instructors and surname prefixes');
+assert(lookupGpaForCourse(c, 'lee').dist.B === 2, 'Accumulate distributions');
+assert(lookupGpaForCourse(c, 'smith').gpa === 0, 'Real zero GPA');
+assert(!lookupGpaForCourse(c, 'jones'), 'Withdrawals do not count as grades');
+summarizeGrades(c);
+assert(c._gpa === 3.5 && c._gpaStudents === 5 && c._pctA === 0.4,
+  'Use the largest sample for GPA and all graded students for percent A');
+let failed = false;
+try { buildGpaData('Invalid file'); } catch (error) { failed = true; }
+assert(failed, 'Malformed history should trigger the retry state');
+log('Grade worker checks passed');
+'''
+        self.run_javascript('const self = {};\n' + worker + lookup + summary + harness,
+                            'Grade worker checks passed')
+
+    def test_grade_failure_and_retry_update_current_semester(self):
+        html = (ROOT / 'index.html').read_text()
+        loader = html[html.index('  function loadGradeHistory('):html.index('  async function loadData(')]
+        harness = r'''
+const log = typeof print === 'function' ? print : globalThis.console.log;
+function assert(ok, message) { if (!ok) throw new Error(message); }
+const console = {warn(){}};
+const status = {append(space, button){this.retry = button;}};
+const document = {getElementById:()=>status, createElement:()=>({}), querySelectorAll:()=>[card]};
+const card = {dataset:{course:'CS 101'}};
+let worker;
+class Worker {
+  constructor(){worker = this;}
+  postMessage(){}
+  terminate(){this.done = true;}
+}
+class URL {}
+function setTimeout(){}
+function clearTimeout(){}
+const GPA_URL = 'grades.csv', activeSortVal = 'alpha', submittedNeeds = null;
+const activePanelCourse = 'CS 101';
+let gpaStatus, gpaByCourse = null, panel, table;
+const courseMap = {'CS 101':{_lastNames:['test']}};
+let courseKeys = ['CS 101'];
+function gradeSummary(c){return gpaStatus || c._gpa;}
+function renderPanelMeta(c){panel=c._gpa;}
+function buildInstrTable(c, label){table=label || c._gpa;}
+function lookupGpaForCourse(){return {students:2,gpa:3.5,dist:{'A+':0,A:1}};}
+loadGradeHistory();
+worker.onmessage({data:{error:'HTTP 503'}});
+assert(worker.done && !gpaByCourse && status.retry && card.innerHTML.includes('unavailable'),
+  'Failed grades should leave a retry action and explain the missing metrics');
+status.retry.onclick();
+assert(!worker.done && table.includes('Loading'), 'Retry should start a fresh worker');
+const original = courseMap['CS 101'];
+courseMap['CS 101'] = {_lastNames:['test']};
+worker.onmessage({data:{byCourse:new Map()}});
+assert(worker.done && original._gpa === undefined && courseMap['CS 101']._gpa === 3.5,
+  'Only update the current semester');
+assert(panel === 3.5 && table === 3.5 && card.innerHTML === 3.5, 'Refresh current grade displays');
+log('Grade retry checks passed');
+'''
+        self.run_javascript(loader + harness, 'Grade retry checks passed')
+
+    def test_search_relevance_and_sorting_within_groups(self):
+        html = (ROOT / 'index.html').read_text()
+        sorting = html[html.index('  function sortKeys('):html.index('  function updateChipAllState(')]
+        filtering = html[html.index('  function containsSearchWords('):html.index('  function gpaColorClass(')]
+        harness = r'''
+const log = typeof print === 'function' ? print : console.log;
+const document = {getElementById:()=>({value:'  art '})};
+const activeOther = new Set(), activeLevels = new Set(), activeCredits = new Set(),
+  activeGeneds = new Set(), activeTerm = new Set(), activeFormats = new Set();
+let activeSortVal='gpa', filtered, filteredInstructors, filteredDescriptions;
+const courseMap = {};
+function course(key, name, teacher, desc, gpa) {
+  courseMap[key] = {subject:key.split(' ')[0], _searchName:name,
+    _searchInstructors:teacher, _searchDesc:desc, _gpa:gpa};
+}
+course('AA 100','EARTH','','',4);
+course('AA 101','ART THEORY','ART','ART',3);
+course('AA 102','ART HISTORY','','',3.5);
+course('ART 100','INTRO','','',null);
+course('AA 103','','CARTER','ART',4);
+course('AA 104','','ART, J','',3);
+course('AA 105','','','PART',4);
+course('AA 106','','','OF ART',2);
+const courseKeys = Object.keys(courseMap);
+function intCreditsSelected(){return [];}
+function renderGrid(){}
+applyFilter();
+if (filtered.join() !== 'ART 100,AA 102,AA 101,AA 100' ||
+    filteredInstructors.join() !== 'AA 104,AA 103' || filteredDescriptions.join() !== 'AA 106,AA 105')
+  throw new Error('Respect exact, word and partial matches before GPA, with no duplicates');
+log('Search checks passed');
+'''
+        self.run_javascript(sorting + filtering + harness, 'Search checks passed')
+
+    def test_result_batches_expand_independently_past_old_limit(self):
+        html = (ROOT / 'index.html').read_text()
+        grid = html[html.index('  function renderGrid()'):html.index('  function updateBackBtn()')]
+        harness = r'''
+const log = typeof print === 'function' ? print : console.log;
+const searchInput = {value:'test'};
+const filtered = Array.from({length:125}, (_, i) => 'course' + i);
+const filteredInstructors = filtered.slice(0, 29), filteredDescriptions = [];
+const buttons = [], count = {};
+const grid = {replaceChildren(){},append(node){if(node.type === 'button') buttons.push(node);}};
+const document = {
+  getElementById: id => id === 'courses-grid' ? grid : count,
+  createElement: () => ({
+    style:{}, cards:'', setAttribute(){}, remove(){this.removed=true;},
+    previousElementSibling:{nextElementSibling:{focus(){}}},
+    insertAdjacentHTML(position, html){this.cards+=html;}
+  })
+};
+function renderCourseCard(key, query){return (query || '') + key + ',';}
+renderGrid();
+const [titles, instructors] = buttons;
+const original = instructors.cards;
+if (count.textContent !== '154 courses' || titles.cards.includes('course24,'))
+  throw new Error('Initial render must be bounded and count all results');
+for(let i=0;i<5;i++) titles.onclick();
+if (!titles.removed || titles.cards !== filtered.join(',') + ',' || instructors.cards !== original)
+  throw new Error('Expanding titles must reach every course once without changing instructors');
+instructors.onclick();
+if (!instructors.removed || instructors.cards !== filteredInstructors.map(k=>'TEST'+k+',').join(''))
+  throw new Error('Preserve instructor highlighting in later batches');
+log('Result batch checks passed');
+'''
+        self.run_javascript(grid + harness, 'Result batch checks passed')
+
     def test_planner_average_excludes_missing_gpas(self):
         html = (ROOT / 'index.html').read_text()
         start = html.index('  function findCombos(')
-        end = html.index('  function runPlanner()', start)
+        end = html.index('  function runPlanner(', start)
         harness = r'''
 function assert(ok, message) { if (!ok) throw new Error(message); }
 let courseMap = {};
@@ -221,6 +386,7 @@ const courseMap = {
 function escapeHtml(value) { return value; }
 function linkifyDesc(value) { return value; }
 function gpaColorClass() { return 'b-green'; }
+const gpaStatus = '';
 function buildInstrTable() {}
 function renderSections() {}
 function lookupGpaForCourse(course) {
